@@ -1,0 +1,507 @@
+
+-- =====================================================
+-- DBMS PHASE 4
+-- ONLINE SHOPPING MANAGEMENT SYSTEM
+-- MYSQL 8.0
+-- =====================================================
+
+-- PART 1: DATABASE CREATION
+
+CREATE DATABASE IF NOT EXISTS online_shopping;
+USE online_shopping;
+
+
+-- PART 2: DROP OLD TABLES (FOR CLEAN EXECUTION)
+
+DROP TRIGGER IF EXISTS BeforeOrderItemInsert;
+DROP TRIGGER IF EXISTS AfterOrderItemInsert;
+
+DROP PROCEDURE IF EXISTS ProcessPendingOrders;
+DROP PROCEDURE IF EXISTS GenerateCustomerSpendingReport;
+DROP PROCEDURE IF EXISTS UpdateOrderStatus;
+DROP PROCEDURE IF EXISTS GetCustomerOrderSummary;
+
+DROP FUNCTION IF EXISTS CalculateOrderTotal;
+DROP FUNCTION IF EXISTS CountCustomerOrders;
+
+DROP TABLE IF EXISTS stock_audit;
+DROP TABLE IF EXISTS customer_spending_report;
+DROP TABLE IF EXISTS order_processing_log;
+DROP TABLE IF EXISTS order_items;
+DROP TABLE IF EXISTS orders;
+DROP TABLE IF EXISTS products;
+DROP TABLE IF EXISTS customers;
+
+
+-- PART 3: CREATE TABLES
+
+CREATE TABLE customers (
+    customer_id INT PRIMARY KEY AUTO_INCREMENT,
+    customer_name VARCHAR(100) NOT NULL,
+    email VARCHAR(150) NOT NULL UNIQUE
+);
+
+CREATE TABLE products (
+    product_id INT PRIMARY KEY AUTO_INCREMENT,
+    product_name VARCHAR(120) NOT NULL,
+    price DECIMAL(10,2) NOT NULL,
+    stock INT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE orders (
+    order_id INT PRIMARY KEY AUTO_INCREMENT,
+    customer_id INT NOT NULL,
+    order_date DATETIME DEFAULT CURRENT_TIMESTAMP,
+    status VARCHAR(20) DEFAULT 'PENDING',
+    FOREIGN KEY (customer_id)
+    REFERENCES customers(customer_id)
+);
+
+CREATE TABLE order_items (
+    order_item_id INT PRIMARY KEY AUTO_INCREMENT,
+    order_id INT NOT NULL,
+    product_id INT NOT NULL,
+    quantity INT NOT NULL,
+    unit_price DECIMAL(10,2) NOT NULL,
+    FOREIGN KEY (order_id)
+    REFERENCES orders(order_id),
+    FOREIGN KEY (product_id)
+    REFERENCES products(product_id)
+);
+
+CREATE TABLE order_processing_log (
+    log_id INT PRIMARY KEY AUTO_INCREMENT,
+    order_id INT NOT NULL,
+    processed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    message VARCHAR(255)
+);
+
+CREATE TABLE customer_spending_report (
+    report_id INT PRIMARY KEY AUTO_INCREMENT,
+    customer_id INT NOT NULL,
+    total_spending DECIMAL(12,2),
+    generated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE stock_audit (
+    audit_id INT PRIMARY KEY AUTO_INCREMENT,
+    product_id INT NOT NULL,
+    quantity_reduced INT,
+    remaining_stock INT,
+    action_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+    note VARCHAR(255)
+);
+
+
+-- PART 4: INSERT SAMPLE DATA
+
+INSERT INTO customers (customer_name, email)
+VALUES
+('Aarav Sharma', 'aarav@example.com'),
+('Meera Kaur', 'meera@example.com'),
+('Rohan Verma', 'rohan@example.com');
+
+INSERT INTO products (product_name, price, stock)
+VALUES
+('Wireless Mouse', 599, 50),
+('Keyboard', 999, 30),
+('Headphones', 1499, 20);
+
+INSERT INTO orders (customer_id, status)
+VALUES
+(1, 'PENDING'),
+(2, 'PENDING'),
+(1, 'COMPLETED');
+
+
+-- PART 5: CURSOR PROGRAM 1
+-- PROCESS PENDING ORDERS
+
+DELIMITER //
+
+CREATE PROCEDURE ProcessPendingOrders()
+BEGIN
+    DECLARE v_done INT DEFAULT 0;
+    DECLARE v_order_id INT;
+
+    DECLARE order_cursor CURSOR FOR
+        SELECT order_id
+        FROM orders
+        WHERE status = 'PENDING';
+
+    DECLARE CONTINUE HANDLER FOR NOT FOUND
+        SET v_done = 1;
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+
+    OPEN order_cursor;
+
+    read_loop: LOOP
+
+        FETCH order_cursor INTO v_order_id;
+
+        IF v_done = 1 THEN
+            LEAVE read_loop;
+        END IF;
+
+        INSERT INTO order_processing_log
+        (order_id, message)
+        VALUES
+        (v_order_id, 'Pending order reviewed by cursor');
+
+    END LOOP;
+
+    CLOSE order_cursor;
+
+    COMMIT;
+END //
+
+
+-- PART 6: CURSOR PROGRAM 2
+-- GENERATE CUSTOMER SPENDING REPORT
+
+CREATE PROCEDURE GenerateCustomerSpendingReport()
+BEGIN
+    DECLARE v_done INT DEFAULT 0;
+    DECLARE v_customer_id INT;
+    DECLARE v_total DECIMAL(12,2);
+
+    DECLARE customer_cursor CURSOR FOR
+        SELECT customer_id FROM customers;
+
+    DECLARE CONTINUE HANDLER FOR NOT FOUND
+        SET v_done = 1;
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+
+    OPEN customer_cursor;
+
+    customer_loop: LOOP
+
+        FETCH customer_cursor INTO v_customer_id;
+
+        IF v_done = 1 THEN
+            LEAVE customer_loop;
+        END IF;
+
+        SELECT COALESCE(SUM(oi.quantity * oi.unit_price), 0)
+        INTO v_total
+        FROM orders o
+        JOIN order_items oi
+        ON o.order_id = oi.order_id
+        WHERE o.customer_id = v_customer_id;
+
+        INSERT INTO customer_spending_report
+        (customer_id, total_spending)
+        VALUES
+        (v_customer_id, v_total);
+
+    END LOOP;
+
+    CLOSE customer_cursor;
+
+    COMMIT;
+END //
+
+
+-- PART 7: STORED PROCEDURE 1
+-- UPDATE ORDER STATUS
+
+CREATE PROCEDURE UpdateOrderStatus(
+    IN p_order_id INT,
+    IN p_new_status VARCHAR(20)
+)
+BEGIN
+    DECLARE v_count INT DEFAULT 0;
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        RESIGNAL;
+    END;
+
+    IF p_new_status NOT IN
+    ('PENDING', 'PROCESSING', 'SHIPPED',
+     'COMPLETED', 'CANCELLED') THEN
+
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Invalid order status';
+
+    END IF;
+
+    SELECT COUNT(*)
+    INTO v_count
+    FROM orders
+    WHERE order_id = p_order_id;
+
+    IF v_count = 0 THEN
+
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Order ID does not exist';
+
+    END IF;
+
+    UPDATE orders
+    SET status = p_new_status
+    WHERE order_id = p_order_id;
+
+END //
+
+
+-- PART 8: STORED PROCEDURE 2
+-- CUSTOMER ORDER SUMMARY
+
+CREATE PROCEDURE GetCustomerOrderSummary(
+    IN p_customer_id INT,
+    OUT p_order_count INT
+)
+BEGIN
+    DECLARE v_count INT DEFAULT 0;
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        RESIGNAL;
+    END;
+
+    SELECT COUNT(*)
+    INTO v_count
+    FROM customers
+    WHERE customer_id = p_customer_id;
+
+    IF v_count = 0 THEN
+
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Customer ID does not exist';
+
+    END IF;
+
+    SELECT COUNT(*)
+    INTO p_order_count
+    FROM orders
+    WHERE customer_id = p_customer_id;
+
+END //
+
+
+-- PART 9: FUNCTION 1
+-- CALCULATE ORDER TOTAL
+
+CREATE FUNCTION CalculateOrderTotal(
+    p_order_id INT
+)
+RETURNS DECIMAL(12,2)
+READS SQL DATA
+BEGIN
+    DECLARE v_total DECIMAL(12,2) DEFAULT 0;
+    DECLARE v_count INT DEFAULT 0;
+
+    SELECT COUNT(*)
+    INTO v_count
+    FROM orders
+    WHERE order_id = p_order_id;
+
+    IF v_count = 0 THEN
+
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Order ID does not exist';
+
+    END IF;
+
+    SELECT COALESCE(SUM(quantity * unit_price), 0)
+    INTO v_total
+    FROM order_items
+    WHERE order_id = p_order_id;
+
+    RETURN v_total;
+END //
+
+
+-- PART 10: FUNCTION 2
+-- COUNT CUSTOMER ORDERS
+
+CREATE FUNCTION CountCustomerOrders(
+    p_customer_id INT
+)
+RETURNS INT
+READS SQL DATA
+BEGIN
+    DECLARE v_order_count INT DEFAULT 0;
+    DECLARE v_customer_count INT DEFAULT 0;
+
+    SELECT COUNT(*)
+    INTO v_customer_count
+    FROM customers
+    WHERE customer_id = p_customer_id;
+
+    IF v_customer_count = 0 THEN
+
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Customer ID does not exist';
+
+    END IF;
+
+    SELECT COUNT(*)
+    INTO v_order_count
+    FROM orders
+    WHERE customer_id = p_customer_id;
+
+    RETURN v_order_count;
+END //
+
+
+-- PART 11: TRIGGER 1
+-- VALIDATE PRODUCT STOCK BEFORE INSERT
+
+CREATE TRIGGER BeforeOrderItemInsert
+BEFORE INSERT ON order_items
+FOR EACH ROW
+BEGIN
+    DECLARE v_stock INT DEFAULT NULL;
+
+    IF NEW.quantity <= 0 THEN
+
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Quantity must be greater than zero';
+
+    END IF;
+
+    SELECT stock
+    INTO v_stock
+    FROM products
+    WHERE product_id = NEW.product_id;
+
+    IF v_stock IS NULL THEN
+
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Product does not exist';
+
+    END IF;
+
+    IF v_stock < NEW.quantity THEN
+
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Insufficient stock';
+
+    END IF;
+END //
+
+
+-- PART 12: TRIGGER 2
+-- AUTOMATICALLY REDUCE PRODUCT STOCK
+
+CREATE TRIGGER AfterOrderItemInsert
+AFTER INSERT ON order_items
+FOR EACH ROW
+BEGIN
+
+    UPDATE products
+    SET stock = stock - NEW.quantity
+    WHERE product_id = NEW.product_id;
+
+    INSERT INTO stock_audit
+    (
+        product_id,
+        quantity_reduced,
+        remaining_stock,
+        note
+    )
+    SELECT
+        product_id,
+        NEW.quantity,
+        stock,
+        CONCAT(
+            'Stock reduced for order item ',
+            NEW.order_item_id
+        )
+    FROM products
+    WHERE product_id = NEW.product_id;
+
+END //
+
+DELIMITER ;
+
+
+-- PART 13: INSERT ORDER ITEMS
+-- BOTH TRIGGERS EXECUTE AUTOMATICALLY
+
+INSERT INTO order_items
+(order_id, product_id, quantity, unit_price)
+VALUES
+(1, 1, 2, 599),
+(1, 2, 1, 999),
+(2, 3, 1, 1499),
+(3, 1, 1, 599);
+
+
+-- PART 14: EXECUTE CURSOR PROGRAMS
+
+CALL ProcessPendingOrders();
+
+CALL GenerateCustomerSpendingReport();
+
+
+-- PART 15: EXECUTE STORED PROCEDURES
+
+CALL UpdateOrderStatus(1, 'PROCESSING');
+
+CALL GetCustomerOrderSummary(1, @order_count);
+
+SELECT @order_count AS total_orders;
+
+
+-- PART 16: EXECUTE FUNCTIONS
+
+SELECT CalculateOrderTotal(1) AS order_total;
+
+SELECT CountCustomerOrders(1) AS total_orders;
+
+
+-- PART 17: DISPLAY ALL TABLES
+
+SELECT * FROM customers;
+
+SELECT * FROM products;
+
+SELECT * FROM orders;
+
+SELECT * FROM order_items;
+
+SELECT * FROM order_processing_log;
+
+SELECT * FROM customer_spending_report;
+
+SELECT * FROM stock_audit;
+
+
+-- PART 18: TEST STOCK VALIDATION
+-- UNCOMMENT TO TEST THE ERROR
+
+-- INSERT INTO order_items
+-- (order_id, product_id, quantity, unit_price)
+-- VALUES (1, 1, 99999, 599);
+
+
+-- PART 19: FINAL VERIFICATION
+
+SHOW PROCEDURE STATUS
+WHERE Db = 'online_shopping';
+
+SHOW FUNCTION STATUS
+WHERE Db = 'online_shopping';
+
+SHOW TRIGGERS FROM online_shopping;
+
+-- =====================================================
+-- END OF DBMS PHASE 4 PROJECT
+-- =====================================================
